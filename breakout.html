@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>打砖块</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #1a1a2e;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 100vh;
+    min-height: -webkit-fill-available;
+    font-family: 'Segoe UI', sans-serif;
+    flex-direction: column;
+    gap: 8px;
+    overflow: hidden;
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  #hud {
+    display: flex;
+    gap: 24px;
+    color: #eee;
+    font-size: 16px;
+  }
+  #hud span { color: #0ff; font-weight: bold; }
+  canvas {
+    background: #16213e;
+    border: 2px solid #0f3460;
+    border-radius: 8px;
+    display: block;
+    max-width: 100vw;
+    max-height: 78vh;
+  }
+  #startBtn {
+    padding: 14px 40px;
+    font-size: 20px;
+    background: #0f3460;
+    color: #0ff;
+    border: 2px solid #0ff;
+    border-radius: 8px;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #startBtn.hidden { display: none; }
+  #pauseBtn {
+    padding: 4px 14px;
+    background: #0f3460;
+    color: #0ff;
+    border: 1px solid #0ff;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 14px;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #tip { color: #888; font-size: 13px; }
+</style>
+</head>
+<body>
+
+<div id="hud">
+  <div>分数: <span id="score">0</span></div>
+  <div>生命: <span id="lives">3</span></div>
+  <div>关卡: <span id="level">1</span></div>
+  <div id="pauseBtn">暂停</div>
+</div>
+<canvas id="game" width="780" height="620"></canvas>
+<button id="startBtn">开始游戏</button>
+<div id="tip">← → 或 滑动控制挡板 | 点击发射小球</div>
+
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const scoreEl = document.getElementById('score');
+const livesEl = document.getElementById('lives');
+const levelEl = document.getElementById('level');
+const startBtn = document.getElementById('startBtn');
+
+const W = canvas.width;
+const H = canvas.height;
+
+function getCanvasX(clientX) {
+  const rect = canvas.getBoundingClientRect();
+  return (clientX - rect.left) * (W / rect.width);
+}
+
+let score, lives, level, paused, running;
+let ball, paddle, bricks;
+let leftPressed = false, rightPressed = false;
+let mouseX = W / 2;
+let speedMultiplier;
+let speedIncrement; // 每次加速的幅度，会逐渐增大
+let ballLaunched;
+
+const brickColors = ['#e74c3c','#e67e22','#f1c40f','#2ecc71','#3498db','#9b59b6','#e84393','#00cec9'];
+
+// ============ 地图生成器 ============
+
+// 地图1：标准满铺方阵
+function mapStandard(cols, rows, bw, bh, padding, offsetTop, offsetLeft) {
+  const list = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      list.push({
+        x: offsetLeft + c * (bw + padding),
+        y: offsetTop + r * (bh + padding),
+        w: bw, h: bh, alive: true,
+        color: brickColors[r % brickColors.length],
+        hits: 1
+      });
+    }
+  }
+  return list;
+}
+
+// 地图2：倒三角（顶部宽底部窄）
+function mapInvTriangle(cols, rows, bw, bh, padding, offsetTop, offsetLeft) {
+  const list = [];
+  const centerC = Math.floor(cols / 2);
+  for (let r = 0; r < rows; r++) {
+    // 顶部满宽，越往下越窄
+    const halfW = Math.floor((cols / 2) * (1 - r / rows));
+    for (let c = centerC - halfW; c <= centerC + halfW; c++) {
+      if (c < 0 || c >= cols) continue;
+      list.push({
+        x: offsetLeft + c * (bw + padding),
+        y: offsetTop + r * (bh + padding),
+        w: bw, h: bh, alive: true,
+        color: brickColors[(r + c) % brickColors.length],
+        hits: r < 3 ? 2 : 1
+      });
+    }
+  }
+  return list;
+}
+
+// 地图3：边框 + 中心十字
+function mapFrame(cols, rows, bw, bh, padding, offsetTop, offsetLeft) {
+  const list = [];
+  const midR = Math.floor(rows / 2);
+  const midC = Math.floor(cols / 2);
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const isEdge = r === 0 || r === rows - 1 || c === 0 || c === cols - 1;
+      const isCross = r === midR || c === midC;
+      if (!isEdge && !isCross) continue;
+      list.push({
+        x: offsetLeft + c * (bw + padding),
+        y: offsetTop + r * (bh + padding),
+        w: bw, h: bh, alive: true,
+        color: brickColors[(r + c) % brickColors.length],
+        hits: (isEdge && (r === 0 || r === rows - 1)) ? 2 : 1
+      });
+    }
+  }
+  return list;
+}
+
+// 地图4：同心菱形环
+function mapDiamondRings(cols, rows, bw, bh, padding, offsetTop, offsetLeft) {
+  const list = [];
+  const centerR = rows / 2 - 0.5;
+  const centerC = cols / 2 - 0.5;
+  const maxDist = Math.min(rows, cols) / 2;
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const dist = Math.abs(r - centerR) / (rows / 2) + Math.abs(c - centerC) / (cols / 2);
+      // 保留菱形轮廓：距离在 0.4~0.55, 0.7~0.85, 0.95~1.1 的环
+      const ring1 = dist >= 0.35 && dist <= 0.55;
+      const ring2 = dist >= 0.65 && dist <= 0.85;
+      const ring3 = dist >= 0.9;
+      if (!ring1 && !ring2 && !ring3) continue;
+      list.push({
+        x: offsetLeft + c * (bw + padding),
+        y: offsetTop + r * (bh + padding),
+        w: bw, h: bh, alive: true,
+        color: brickColors[(r + c) % brickColors.length],
+        hits: ring3 ? 2 : 1
+      });
+    }
+  }
+  return list;
+}
+
+const mapGenerators = [mapStandard, mapInvTriangle, mapFrame, mapDiamondRings];
+
+function initLevel(lvl) {
+  level = lvl;
+  levelEl.textContent = level;
+
+  const rows = Math.min(8 + level, 14);
+  const cols = 10;
+  const bw = 68;
+  const bh = 22;
+  const padding = 6;
+  const offsetTop = 30;
+  const offsetLeft = (W - cols * (bw + padding) + padding) / 2;
+
+  // 随机选一张地图
+  const gen = mapGenerators[Math.floor(Math.random() * mapGenerators.length)];
+  bricks = gen(cols, rows, bw, bh, padding, offsetTop, offsetLeft);
+
+  // 高关卡给部分砖加血
+  if (level >= 2) {
+    bricks.forEach(b => {
+      if (b.y < offsetTop + 3 * (bh + padding)) b.hits = Math.max(b.hits, 2);
+    });
+  }
+  if (level >= 4) {
+    bricks.forEach(b => {
+      if (b.y < offsetTop + 2 * (bh + padding)) b.hits = Math.max(b.hits, 3);
+    });
+  }
+}
+
+function resetBall() {
+  ballLaunched = false;
+  ball = {
+    x: paddle.x + paddle.w / 2,
+    y: paddle.y - 10,
+    r: 8,
+    dx: 0,
+    dy: 0
+  };
+}
+
+function launchBall() {
+  if (ballLaunched) return;
+  ballLaunched = true;
+  const baseSpeed = 2.2;
+  const speed = baseSpeed * speedMultiplier;
+  ball.dx = 0;
+  ball.dy = -speed;
+}
+
+function resetPaddle() {
+  paddle = { w: 110, h: 14, x: (W - 110) / 2, y: H - 30 };
+}
+
+function init() {
+  score = 0; lives = 3;
+  speedMultiplier = 1;
+  speedIncrement = 0.03;
+  scoreEl.textContent = score;
+  livesEl.textContent = lives;
+  paused = false;
+  resetPaddle();
+  initLevel(1);
+  resetBall();
+}
+
+function drawBall() {
+  ctx.beginPath();
+  ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
+  ctx.fillStyle = '#0ff';
+  ctx.shadowColor = '#0ff';
+  ctx.shadowBlur = 12;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.closePath();
+}
+
+function drawPaddle() {
+  ctx.fillStyle = '#0ff';
+  ctx.shadowColor = '#0ff';
+  ctx.shadowBlur = 8;
+  ctx.beginPath();
+  ctx.roundRect(paddle.x, paddle.y, paddle.w, paddle.h, 7);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+}
+
+function drawBricks() {
+  bricks.forEach(b => {
+    if (!b.alive) return;
+    ctx.fillStyle = b.color;
+    ctx.shadowColor = b.color;
+    ctx.shadowBlur = 4;
+    ctx.beginPath();
+    ctx.roundRect(b.x, b.y, b.w, b.h, 4);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    if (b.hits > 1) {
+      ctx.fillStyle = '#fff';
+      ctx.font = '12px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(b.hits, b.x + b.w/2, b.y + b.h/2 + 4);
+    }
+  });
+}
+
+function drawLaunchHint() {
+  if (!ballLaunched && running && !paused) {
+    ctx.fillStyle = 'rgba(0,255,255,0.6)';
+    ctx.font = '16px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('点击屏幕发射小球', W / 2, H - 70);
+  }
+}
+
+function drawPause() {
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#0ff';
+  ctx.font = '36px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('已暂停', W/2, H/2);
+}
+
+function applySpeedMultiplier() {
+  const baseSpeed = 2.2;
+  const speed = baseSpeed * speedMultiplier;
+  const currentSpeed = Math.sqrt(ball.dx * ball.dx + ball.dy * ball.dy);
+  if (currentSpeed > 0) {
+    ball.dx = (ball.dx / currentSpeed) * speed;
+    ball.dy = (ball.dy / currentSpeed) * speed;
+  }
+}
+
+function update() {
+  if (paused) return;
+
+  // 挡板移动
+  if (leftPressed) paddle.x -= 7;
+  if (rightPressed) paddle.x += 7;
+  paddle.x = mouseX - paddle.w / 2;
+  if (paddle.x < 0) paddle.x = 0;
+  if (paddle.x + paddle.w > W) paddle.x = W - paddle.w;
+
+  // 未发射时球跟随挡板
+  if (!ballLaunched) {
+    ball.x = paddle.x + paddle.w / 2;
+    ball.y = paddle.y - ball.r - 2;
+    return;
+  }
+
+  // 球移动
+  ball.x += ball.dx;
+  ball.y += ball.dy;
+
+  // 左右墙反弹
+  if (ball.x - ball.r <= 0 || ball.x + ball.r >= W) ball.dx = -ball.dx;
+  // 顶部反弹
+  if (ball.y - ball.r <= 0) ball.dy = -ball.dy;
+
+  // 底部 - 失去生命
+  if (ball.y - ball.r >= H) {
+    lives--;
+    livesEl.textContent = lives;
+    if (lives <= 0) {
+      running = false;
+      startBtn.textContent = '重新开始';
+      startBtn.classList.remove('hidden');
+      ctx.fillStyle = 'rgba(0,0,0,0.6)';
+      ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = '#e74c3c';
+      ctx.font = '40px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('游戏结束', W/2, H/2 - 20);
+      ctx.fillStyle = '#0ff';
+      ctx.font = '20px sans-serif';
+      ctx.fillText('最终得分: ' + score, W/2, H/2 + 20);
+      return;
+    }
+    speedMultiplier = 1; // 重置速度
+    resetPaddle();
+    resetBall();
+  }
+
+  // 挡板碰撞
+  if (
+    ball.y + ball.r >= paddle.y &&
+    ball.y + ball.r <= paddle.y + paddle.h &&
+    ball.x >= paddle.x &&
+    ball.x <= paddle.x + paddle.w
+  ) {
+    ball.dy = -Math.abs(ball.dy);
+    let hit = (ball.x - paddle.x) / paddle.w;
+    ball.dx = 5 * (hit - 0.5);
+    speedMultiplier = Math.min(speedMultiplier + speedIncrement, 2.5);
+    speedIncrement = Math.min(speedIncrement + 0.002, 0.08);
+    applySpeedMultiplier();
+  }
+
+  // 砖块碰撞（每次只击中一个）
+  let allDestroyed = true;
+  let hitOne = false;
+  for (let i = 0; i < bricks.length; i++) {
+    const b = bricks[i];
+    if (!b.alive) continue;
+    allDestroyed = false;
+    if (hitOne) continue;
+    if (
+      ball.x + ball.r > b.x &&
+      ball.x - ball.r < b.x + b.w &&
+      ball.y + ball.r > b.y &&
+      ball.y - ball.r < b.y + b.h
+    ) {
+      hitOne = true;
+      b.hits--;
+      if (b.hits <= 0) {
+        b.alive = false;
+        score += 10 * level;
+      }
+      scoreEl.textContent = score;
+      ball.dy = -ball.dy;
+      speedMultiplier = Math.min(speedMultiplier + speedIncrement * 0.5, 2.5);
+      applySpeedMultiplier();
+    }
+  }
+
+  // 过关
+  if (allDestroyed) {
+    initLevel(level + 1);
+    resetPaddle();
+    resetBall();
+  }
+}
+
+function gameLoop() {
+  if (!running) return;
+  ctx.clearRect(0, 0, W, H);
+  drawBricks();
+  drawPaddle();
+  drawBall();
+  drawLaunchHint();
+  if (paused) drawPause();
+  update();
+  requestAnimationFrame(gameLoop);
+}
+
+// 键盘
+document.addEventListener('keydown', e => {
+  if (e.key === 'ArrowLeft') leftPressed = true;
+  if (e.key === 'ArrowRight') rightPressed = true;
+  if (e.key === ' ' && running) {
+    e.preventDefault();
+    if (!ballLaunched) { launchBall(); return; }
+    paused = !paused;
+  }
+});
+document.addEventListener('keyup', e => {
+  if (e.key === 'ArrowLeft') leftPressed = false;
+  if (e.key === 'ArrowRight') rightPressed = false;
+});
+
+// 鼠标
+canvas.addEventListener('mousemove', e => {
+  mouseX = getCanvasX(e.clientX);
+});
+canvas.addEventListener('click', () => {
+  if (running && !paused) launchBall();
+});
+
+// 触摸
+document.addEventListener('touchmove', e => {
+  e.preventDefault();
+  if (e.touches.length > 0) mouseX = getCanvasX(e.touches[0].clientX);
+}, { passive: false });
+document.addEventListener('touchstart', e => {
+  if (e.touches.length > 0) mouseX = getCanvasX(e.touches[0].clientX);
+  if (running && !paused) launchBall();
+}, { passive: true });
+
+// 暂停按钮
+const pauseBtn = document.getElementById('pauseBtn');
+pauseBtn.addEventListener('click', () => {
+  if (running && ballLaunched) paused = !paused;
+});
+
+// 开始按钮
+startBtn.addEventListener('click', () => {
+  init();
+  running = true;
+  startBtn.classList.add('hidden');
+  gameLoop();
+});
+
+document.addEventListener('gesturestart', e => e.preventDefault());
+</script>
+</body>
+</html>
